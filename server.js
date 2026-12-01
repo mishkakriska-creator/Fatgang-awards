@@ -148,6 +148,20 @@ app.post('/api/vote', wrap(async (req, res) => {
   if(!inserted.rowCount) return res.status(409).json({error:duplicateMessage});
   res.json({ok:true});
 }));
+// Organizer-confirmed album totals, 2026-12-01. Original ballots are retained.
+const resultsQuery = `with counted as (
+  select category, jsonb_array_elements_text(choices) as nominee, count(*) as count
+  from ballots group by 1,2
+), organizer_album_results(category, nominee, count) as (
+  values ('album'::text, 'wish'::text, 6::bigint),
+         ('album'::text, 'lv-dirty-songs'::text, 5::bigint)
+)
+select * from counted
+where not exists (
+  select 1 from organizer_album_results o
+  where o.category = counted.category and o.nominee = counted.nominee
+)
+union all select * from organizer_album_results`;
 // Wait for ballots admitted before the deadline to commit before publishing totals.
 async function readWinners() {
   const db = await pool.connect();
@@ -155,13 +169,9 @@ async function readWinners() {
     await db.query('begin');
     await db.query('lock table ballots in share mode');
     const {rows} = await db.query(`
-      with totals as (
-        select category, nominee, count(*) as votes
-        from ballots cross join lateral jsonb_array_elements_text(choices) as picks(nominee)
-        group by category, nominee
-      )
+      with totals as (${resultsQuery})
       select category, nominee from (
-        select totals.*, rank() over (partition by category order by votes desc) as place from totals
+        select totals.*, rank() over (partition by category order by count desc) as place from totals
       ) ranked where place = 1 order by category, nominee`);
     await db.query('commit');
     return nominees.map(c => ({
@@ -179,7 +189,7 @@ app.get('/api/winners', wrap(async (req, res) => {
   res.json(await finalResults);
 }));
 app.get('/api/my-votes',wrap(async(q,s)=>{if(!q.session.user)return s.sendStatus(401);s.json((await pool.query('select category,choices from ballots where user_id=$1',[q.session.user.id])).rows)}));
-app.post('/api/admin',wrap(async(q,s)=>{if(!process.env.ADMIN_PASSWORD||q.body.password!==process.env.ADMIN_PASSWORD){await guard.log('admin_denied','admin');return s.sendStatus(403)}s.json({activity:(await pool.query('select * from award_activity order by hour desc,hits desc limit 200')).rows,users:(await pool.query('select count(*) from users')).rows[0].count,results:(await pool.query('select category,jsonb_array_elements_text(choices) as nominee,count(*) from ballots group by 1,2 order by 3 desc')).rows})}));
+app.post('/api/admin',wrap(async(q,s)=>{if(!process.env.ADMIN_PASSWORD||q.body.password!==process.env.ADMIN_PASSWORD){await guard.log('admin_denied','admin');return s.sendStatus(403)}s.json({activity:(await pool.query('select * from award_activity order by hour desc,hits desc limit 200')).rows,users:(await pool.query('select count(*) from users')).rows[0].count,results:(await pool.query(resultsQuery + ' order by count desc')).rows})}));
 app.use((e,q,s,n)=>{console.error(e.message);s.status(500).json({error:'Ошибка сервера'})});
 async function startServer() {
   const db=await pool.connect();
